@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 0 ]]; then
+    printf 'Usage: bash %s\n' "${0##*/}" >&2
+    exit 2
+fi
+
+distro=unknown
+family=
+if [[ -r /etc/os-release ]]; then
+    . /etc/os-release
+    distro=${ID:-unknown}
+    family=${ID_LIKE:-}
+fi
+printf 'Detected Linux distribution %s.\n' "$distro"
+
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+sed '1,/^__AUDIOVAULT_PAYLOAD__$/d' "$0" | base64 --decode | tar -xz -C "$stage"
+source_dir="$stage/audiovault-desktop"
+install_dir="$HOME/Programs Paradox/AudioVault Desktop"
+applications="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+
+have_dependencies() {
+    "$python" -c 'import sys, bs4, gi; assert sys.version_info >= (3, 9); gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' >/dev/null 2>&1
+}
+
+if [[ $distro == nixos ]]; then
+    if ! command -v nix-build >/dev/null; then
+        printf 'This installer requires nix-build on NixOS.\n' >&2
+        exit 1
+    fi
+    mkdir -p -- "$install_dir"
+    nix-build "$source_dir/default.nix" -o "$install_dir/package"
+    ln -sfnT -- package/bin/audiovault-desktop "$install_dir/audiovault"
+else
+    python=/usr/bin/python3
+    if ! have_dependencies; then
+        case " $distro $family " in
+            *" ubuntu "*|*" debian "*) packages=(apt-get install python3 python3-gi python3-bs4 gir1.2-gtk-3.0) ;;
+            *" fedora "*|*" rhel "*) packages=(dnf install python3 python3-gobject python3-beautifulsoup4 gtk3) ;;
+            *" arch "*) packages=(pacman -S --needed python python-gobject python-beautifulsoup4 gtk3) ;;
+            *" opensuse "*|*" opensuse-tumbleweed "*|*" suse "*) packages=(zypper install python3 python3-gobject python3-beautifulsoup4 typelib-1_0-Gtk-3_0) ;;
+            *)
+                printf 'Install system Python 3, PyGObject, GTK 3 introspection, and Beautiful Soup, then run this installer again.\n' >&2
+                exit 1 ;;
+        esac
+        if [[ $EUID == 0 ]]; then
+            "${packages[@]}"
+        else
+            sudo "${packages[@]}"
+        fi
+        if ! have_dependencies; then
+            printf 'The GTK 3 Python dependencies are still unavailable.\n' >&2
+            exit 1
+        fi
+    fi
+    mkdir -p -- "$install_dir"
+    install -m 644 -- "$source_dir/app.py" "$source_dir/catalog.py" "$install_dir/"
+    launcher=$(mktemp "$install_dir/.launcher.XXXXXX")
+    cat > "$launcher" <<'LAUNCHER'
+#!/bin/sh
+cd -- "$(dirname -- "$0")"
+exec /usr/bin/python3 -B app.py "$@"
+LAUNCHER
+    chmod 755 "$launcher"
+    mv -fT -- "$launcher" "$install_dir/audiovault"
+fi
+
+mkdir -p -- "$applications"
+# Escape for the quoted Exec argument and for the desktop entry value.
+exec_path="$install_dir/audiovault"
+exec_path=${exec_path//\\/\\\\\\\\}
+exec_path=${exec_path//\"/\\\\\"}
+exec_path=${exec_path//\$/\\\\\$}
+exec_path=${exec_path//\`/\\\\\`}
+exec_path=${exec_path//%/%%}
+sed "/^Exec=/d" "$source_dir/audiovault-desktop.desktop" > "$applications/audiovault-desktop.desktop"
+printf 'Exec="%s"\n' "$exec_path" >> "$applications/audiovault-desktop.desktop"
+printf 'Installed AudioVault under %s. Open AudioVault from your application menu.\n' "$install_dir"
+exit 0
+__AUDIOVAULT_PAYLOAD__
